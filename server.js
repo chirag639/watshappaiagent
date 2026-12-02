@@ -23,7 +23,9 @@ const IS_CLOUD = !!(process.env.RENDER || process.env.RENDER_EXTERNAL_URL);
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || (IS_CLOUD ? '0.0.0.0' : '127.0.0.1');
 const DASHBOARD_PASSWORD = process.env.DASHBOARD_PASSWORD || '';
-const MONGODB_URI = process.env.MONGODB_URI || '';
+// accept common misspellings of the variable name too
+const MONGODB_URI = (process.env.MONGODB_URI || process.env.MONGODB_URL || process.env.MONGO_URI || process.env.MONGO_URL ||
+  process.env.mongodb_uri || process.env.mongodb_url || process.env.DATABASE_URL || '').trim();
 const DATA_DIR = path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 // Optional: pre-fill the business name for a new client (they can change it in the setup form)
@@ -98,6 +100,10 @@ function applyLoaded(d) {
 }
 
 async function loadDb() {
+  if (IS_CLOUD && !MONGODB_URI) {
+    throw new Error('MONGODB_URI is not set on Render. Without it the WhatsApp login and all data are lost every time the free server sleeps.' +
+      '\n  → Render → your service → Environment → add key MONGODB_URI (exact spelling) with your MongoDB Atlas connection line.');
+  }
   if (MONGODB_URI) {
     const { MongoClient } = require('mongodb');
     mongo = new MongoClient(MONGODB_URI, { serverSelectionTimeoutMS: 20000 });
@@ -514,6 +520,7 @@ let authHandle = null;
 let reconnectTimer = null;
 let restarting = false;
 let failCount = 0;
+const waStats = { lastIncomingAt: null, lastEventAt: null, undecryptable: 0, lastUndecryptableAt: null, restarts: 0 };
 const pendingSends = new Set(); // "chatId|text" of messages this app is sending
 const sentIds = new Set();
 const timers = new Map();
@@ -552,6 +559,7 @@ async function startWhatsApp() {
       if (!live()) return;
       const { connection, lastDisconnect, qr } = u;
       if (qr) {
+        failCount = 0;
         try { setWa({ status: 'qr', qr: await QRCode.toDataURL(qr, { margin: 1, width: 320 }) }); } catch (e) { console.error('QR', e); }
       }
       if (connection === 'open') {
@@ -564,16 +572,27 @@ async function startWhatsApp() {
       if (connection === 'close') {
         const err = lastDisconnect && lastDisconnect.error;
         const code = err && err.output && err.output.statusCode;
+        const msg = String((err && err.message) || '');
         const loggedOut = lib.DisconnectReason && code === lib.DisconnectReason.loggedOut;
-        setWa({ status: loggedOut ? 'logged_out' : 'disconnected', isReady: false, qr: null, error: loggedOut ? 'Logged out from phone — scan the QR again' : String((err && err.message) || code || '') });
+        const linked = !!(authHandle && authHandle.state && authHandle.state.creds && authHandle.state.creds.registered);
+        console.log(`WhatsApp connection closed: code=${code} linked=${linked} ${msg}`);
         if (loggedOut) {
+          setWa({ status: 'logged_out', isReady: false, qr: null, error: 'Logged out from phone — link again' });
           try { await authHandle.clear(); } catch { /* ignore */ }
           logActivity(null, 'system', 'WhatsApp was logged out. Open Connect WhatsApp and link again.');
-        } else if (wa.everConnected && code !== 515) {
-          console.log('WhatsApp connection closed (' + code + '), reconnecting...');
+          reconnectTimer = setTimeout(() => { if (live()) startWhatsApp(); }, 1500);
+          return;
+        }
+        if (!linked) {
+          // not linked yet: the QR simply expired (or the link step restarted) — show a fresh QR right away
+          setWa({ status: 'starting', isReady: false, qr: null, error: null });
+          reconnectTimer = setTimeout(() => { if (live()) startWhatsApp(); }, 1000);
+          return;
         }
         failCount++;
-        const delay = loggedOut ? 1500 : Math.min(60000, 2000 * failCount);
+        setWa({ status: 'disconnected', isReady: false, qr: null, error: `Reconnecting… (code ${code || '?'}${msg ? ': ' + msg : ''})` });
+        if (failCount === 3) logActivity(null, 'error', `WhatsApp keeps disconnecting (code ${code || '?'}). Trying again automatically.`);
+        const delay = code === 515 ? 500 : Math.min(30000, 2000 * failCount);
         reconnectTimer = setTimeout(() => { if (live()) startWhatsApp(); }, delay);
       }
     });
@@ -588,6 +607,26 @@ async function startWhatsApp() {
     reconnectTimer = setTimeout(startWhatsApp, 20000);
   }
 }
+
+// Watchdog: every 2 minutes make sure the WhatsApp socket is really alive
+setInterval(() => {
+  try {
+    if (!sock || restarting) return;
+    const ws = sock.ws;
+    const closed = ws && ((typeof ws.isClosed === 'boolean' && ws.isClosed) || (typeof ws.isOpen === 'boolean' && !ws.isOpen && !ws.isConnecting));
+    if (wa.isReady && closed) {
+      console.log('Watchdog: socket closed while status was ready — restarting');
+      waStats.restarts++;
+      restartWhatsApp();
+    }
+  } catch (e) { console.error('watchdog', e.message); }
+}, 2 * 60 * 1000);
+
+// Daily fresh reconnect at 22:00 UTC (3:30 AM India, 2 AM Dubai) keeps long-running free servers healthy
+setInterval(() => {
+  const d = new Date();
+  if (d.getUTCHours() === 22 && d.getUTCMinutes() < 5 && wa.isReady) { waStats.restarts++; restartWhatsApp(); }
+}, 5 * 60 * 1000);
 
 async function restartWhatsApp() {
   if (restarting) return;
@@ -647,7 +686,20 @@ function jidPhone(j) { return String(j || '').split('@')[0].split(':')[0]; }
 async function handleUpsert(m, type) {
   const key = m && m.key;
   const jid = key && key.remoteJid;
-  if (!jid || isIgnoredJid(jid) || !m.message) return;
+  waStats.lastEventAt = Date.now();
+  if (!jid || isIgnoredJid(jid)) return;
+  if (!m.message) {
+    // message arrived but could not be decrypted (broken WhatsApp session keys)
+    if (!key.fromMe && m.messageStubType === 2) {
+      waStats.undecryptable++; waStats.lastUndecryptableAt = Date.now();
+      if (waStats.undecryptable === 3 || waStats.undecryptable % 20 === 0) {
+        logActivity(null, 'error', 'Some WhatsApp messages could not be read (encryption error). Reconnecting… If it continues: Connect WhatsApp → Logout → link again.');
+        restartWhatsApp();
+      }
+    }
+    return;
+  }
+  if (!key.fromMe) waStats.lastIncomingAt = Date.now();
   const parsed = parseMessage(m.message);
   if (!parsed) return;
 
@@ -839,7 +891,13 @@ const app = express();
 app.use(express.json({ limit: '2mb' }));
 
 // health check for Render + cron-job.org (no password, keeps the free server awake)
-app.get('/health', (req, res) => res.json({ ok: true, whatsapp: wa.status, time: new Date().toISOString() }));
+app.get('/health', (req, res) => res.json({
+  ok: true, whatsapp: wa.status, storage: kvCol ? 'mongodb' : 'local-file', version: '2026-12-02',
+  lastIncomingMessage: waStats.lastIncomingAt ? new Date(waStats.lastIncomingAt).toISOString() : null,
+  lastWhatsAppEvent: waStats.lastEventAt ? new Date(waStats.lastEventAt).toISOString() : null,
+  unreadableMessages: waStats.undecryptable, autoRestarts: waStats.restarts,
+  aiEnabled: db.settings.aiEnabled, hasApiKey: !!db.settings.apiKey, time: new Date().toISOString(),
+}));
 
 if (IS_CLOUD && !DASHBOARD_PASSWORD) {
   app.use((req, res) => res.status(503).send('Set DASHBOARD_PASSWORD in Render → your service → Environment, then redeploy.'));
@@ -857,6 +915,14 @@ if (DASHBOARD_PASSWORD) {
 }
 
 app.use(express.static(path.join(__dirname, 'public')));
+// If the dashboard files were uploaded to the repo root (without the public/ folder), serve them from there
+for (const [route, file] of [['/', 'index.html'], ['/index.html', 'index.html'], ['/app.js', 'app.js'], ['/style.css', 'style.css']]) {
+  app.get(route, (req, res, next) => {
+    const f = path.join(__dirname, file);
+    if (fs.existsSync(f)) return res.sendFile(f);
+    next();
+  });
+}
 
 const wrap = fn => (req, res) => Promise.resolve(fn(req, res)).catch(e => res.status(400).json({ error: e.message }));
 const maskKey = k => (k ? k.slice(0, 4) + '••••••••' + k.slice(-4) : '');
